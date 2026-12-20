@@ -214,6 +214,74 @@ function rightRotate(value, amount) {
   return (value >>> amount) | (value << (32 - amount));
 }
 
+function subscriptionFormat(request, url) {
+    const format = url.searchParams.get('format');
+    if (format) return format.toLowerCase();
+    return url.searchParams.has('surge') || /^Surge\b/i.test(request.headers.get('User-Agent')) ? 'surge' : 'base64';
+}
+
+function surgeProfile(updateURL, policies) {
+    return `#!MANAGED-CONFIG ${updateURL} interval=86400
+
+[General]
+dns-server = system
+
+[Proxy]
+${policies}
+
+[Proxy Group]
+Auto = url-test, include-all-proxies=true
+Cloudflare = select, Auto, include-all-proxies=true
+
+[Rule]
+RULE-SET,LAN,DIRECT,no-resolve
+FINAL,Cloudflare
+`;
+}
+
+function subscription(request, url, env, id, trojanDisabled) {
+    const format = subscriptionFormat(request, url);
+    const surge = format === 'surge' || format === 'surge-list';
+    const domain = url.hostname;
+    const protocols = trojanDisabled ? [VLS] : [VLS, TRO];
+    const nodes = cfip.map(item => {
+        const [address, label] = item.split('#');
+        // 方括号内的 IPv6 地址也可能包含冒号。
+        const [host, port] = address.split(/:(?!.*\])/);
+        return { host, port: parseInt(port, 10) || 443, label: label || 'Workers' };
+    });
+    const ech = (env.ECH || env.ech || '').trim() || 'cloudflare-ech.com+https://dns.alidns.com/dns-query';
+    const echParam = disableech ? '' : `&ech=${ech}`;
+    const links = protocols.flatMap(type => nodes.map(({host, port, label}, i) => {
+        const name = `${label}-${type}`;
+        if (surge) {
+            // 旧版 Surge 将带版本条件的行视作注释，仍可使用 Trojan。
+            const requirement = format === 'surge' && type === VLS && !trojanDisabled
+                ? '#!REQUIREMENT CORE_VERSION>=6012000 ' : '';
+            const auth = type === VLS ? `username=${id}, tls=true` : `password=${id}`;
+            const title = name.replace(/[=,;#/"\r\n]/g, '-');
+            const server = host.replace(/^\[|\]$/g, '');
+            return `${requirement}${i + 1} ${title} = ${type}, ${server}, ${port}, ${auth}, sni=${domain}, ws=true, ws-path=/?ed=2560, ws-headers=Host:${domain}`;
+        }
+        const encryption = type === VLS ? 'encryption=none&' : '';
+        return `${type}://${id}@${host}:${port}?${encryption}security=tls&sni=${domain}&fp=firefox&allowInsecure=0&type=ws&host=${domain}&path=%2F%3Fed%3D2560${echParam}#${name}`;
+    })).join('\n');
+
+    let body = links;
+    if (format === 'surge') body = surgeProfile(`https://${url.host}${url.pathname}?format=surge`, links);
+    else if (!surge) body = btoa(unescape(encodeURIComponent(links)));
+    return new Response(body, {
+        headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+        },
+    });
+}
+
+function userID(env) {
+    return env.UUID || env.uuid || mainID;
+}
+
 export default {
 	/**
 	 * @param {import("@cloudflare/workers-types").Request} request
@@ -224,19 +292,15 @@ export default {
     async fetch(request, env, ctx) {
         try {
 
-			if (subPath === 'link' || subPath === '') {
-				subPath = mainID;
-			}
-
             const envRelay = env['PR' + 'OXYIP'] || env['pr' + 'oxyip'] || env['pr' + 'oxyIP'];
             if (envRelay) {
                 const servers = envRelay.split(',').map(s => s.trim());
                 relayIP = servers[0]; 
             }
             password = env.PASSWORD || env.PASSWD || env.password || password;
-            subPath = env.SUB_PATH || env.subpath || subPath;
-            mainID = env['U' + 'UID'] || env['u' + 'uid'] || mainID;
-            disabletro = env['DIS' + 'ABLE_TRO' + 'JAN'] || env['CLOSE_TRO' + 'JAN'] || disabletro;
+            const id = userID(env);
+            const token = env.SUB_PATH || env.subpath || (subPath === 'link' || !subPath ? id : subPath);
+            const trojanDisabled = /^(true|1)$/i.test(env.DISABLE_TROJAN ?? env.CLOSE_TROJAN ?? disabletro);
             disableech = env['DISABLE_E' + 'CH'] || env['disable_e' + 'ch'] || disableech;
             
             const url = new URL(request.url);
@@ -283,86 +347,17 @@ export default {
                 }
                 
                 const customRelayIP = wsPathRelayIP || url.searchParams.get('pr'+'oxyip') || request.headers.get('pr'+'oxyip');
-                return await handleVlsRequest(request, customRelayIP);
+                return await handleVlsRequest(request, customRelayIP, id, trojanDisabled);
             } else if (request.method === 'GET') {
                 if (url.pathname === '/') {
                     // TG桌面客户端内置代理页(仅当 ?bridge= 携带有效签名时返回)
                     const gateResp = await gatePage(request, env, url);
                     if (gateResp) return gateResp;
-                    return getHomePage(request, env);
+                    return getHomePage(request, env, token);
                 }
                 
-                if (url.pathname.toLowerCase().includes(`/${subPath.toLowerCase()}`)) {
-                    const currentDomain = url.hostname;
-                    const vlsHeader = VLS;
-                    const troHeader = TRO;
-                    // ECH 配置来源: 读取 ECH/ech 环境变量,未填写时自动使用默认值(cloudflare-ech.com + 阿里DoH)
-                    const echVal = (env['ECH'] || env['ech'] || '').trim() || 'cloudflare-ech.com+https://dns.alidns.com/dns-query';
-                    const echParam = disableech ? '' : `&ech=${echVal}`;
-                    
-                    // 生成 VLE-SS 节点
-                    const vlsLinks = cfip.map(cdnItem => {
-                        let host, port = 443, nodeName = '';
-                        if (cdnItem.includes('#')) {
-                            const parts = cdnItem.split('#');
-                            cdnItem = parts[0];
-                            nodeName = parts[1];
-                        }
-
-                        if (cdnItem.startsWith('[') && cdnItem.includes(']:')) {
-                            const ipv6End = cdnItem.indexOf(']:');
-                            host = cdnItem.substring(0, ipv6End + 1); 
-                            const portStr = cdnItem.substring(ipv6End + 2); 
-                            port = parseInt(portStr) || 443;
-                        } else if (cdnItem.includes(':')) {
-                            const parts = cdnItem.split(':');
-                            host = parts[0];
-                            port = parseInt(parts[1]) || 443;
-                        } else {
-                            host = cdnItem;
-                        }
-                        
-                        const vlsNodeName = nodeName ? `${nodeName}-${vlsHeader}` : `Workers-${vlsHeader}`;
-                        return `${vlsHeader}://${mainID}@${host}:${port}?encryption=none&security=tls&sni=${currentDomain}&fp=firefox&allowInsecure=0&type=ws&host=${currentDomain}&path=%2F%3Fed%3D2560${echParam}#${vlsNodeName}`;
-                    });
-                    
-                    // 生成 Tro-jan 节点
-                    let allLinks = [...vlsLinks];
-                    if (!disabletro) {
-                        const troLinks = cfip.map(cdnItem => {
-                            let host, port = 443, nodeName = '';
-                            if (cdnItem.includes('#')) {
-                                const parts = cdnItem.split('#');
-                                cdnItem = parts[0];
-                                nodeName = parts[1];
-                            }
-
-                            if (cdnItem.startsWith('[') && cdnItem.includes(']:')) {
-                                const ipv6End = cdnItem.indexOf(']:');
-                                host = cdnItem.substring(0, ipv6End + 1); 
-                                const portStr = cdnItem.substring(ipv6End + 2); 
-                                port = parseInt(portStr) || 443;
-                            } else if (cdnItem.includes(':')) {
-                                const parts = cdnItem.split(':');
-                                host = parts[0];
-                                port = parseInt(parts[1]) || 443;
-                            } else {
-                                host = cdnItem;
-                            }
-                            
-                            const troNodeName = nodeName ? `${nodeName}-${troHeader}` : `Workers-${troHeader}`;
-                            return `${troHeader}://${mainID}@${host}:${port}?security=tls&sni=${currentDomain}&fp=firefox&allowInsecure=0&type=ws&host=${currentDomain}&path=%2F%3Fed%3D2560${echParam}#${troNodeName}`;
-                        });
-                        allLinks = [...vlsLinks, ...troLinks];
-                    }
-                    const linksText = allLinks.join('\n');
-                    const base64Content = btoa(unescape(encodeURIComponent(linksText)));
-                    return new Response(base64Content, {
-                        headers: { 
-                            'Content-Type': 'text/plain; charset=utf-8',
-                            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-                        },
-                    });
+                if (url.pathname.toLowerCase().includes(`/${token.toLowerCase()}`)) {
+                    return subscription(request, url, env, id, trojanDisabled);
                 }
             }
             return new Response('Not Found', { status: 404 });
@@ -376,7 +371,7 @@ export default {
  * 
  * @param {import("@cloudflare/workers-types").Request} request
  */
-async function handleVlsRequest(request, customRelayIP) {
+async function handleVlsRequest(request, customRelayIP, id, trojanDisabled) {
     const wssPair = new WebSocketPair();
     const clientSock = wssPair[0];
     const serverSock = wssPair[1];
@@ -398,8 +393,8 @@ async function handleVlsRequest(request, customRelayIP) {
                 return;
             }
             
-            if (!disabletro) {
-                const troResult = await parsetroHeader(chunk, mainID);
+            if (!trojanDisabled) {
+                const troResult = await parsetroHeader(chunk, id);
                 if (!troResult.hasError) {
                     isTro = true;
                     const { addressType, port, hostname, rawClientData } = troResult;
@@ -413,7 +408,7 @@ async function handleVlsRequest(request, customRelayIP) {
                 }
             }
             
-            const { hasError, message, addressType, port, hostname, rawIndex, version, isUDP } = parseVLsPacketHeader(chunk, mainID);
+            const { hasError, message, addressType, port, hostname, rawIndex, version, isUDP } = parseVLsPacketHeader(chunk, id);
             if (hasError) throw new Error(message);
 
             if (isSpeedTestSite(hostname)) {
@@ -1084,7 +1079,7 @@ async function deriveSeed(rawKey) {
 let CFG_CACHE = null;
 async function mkCfg(env) {
   if (CFG_CACHE) return CFG_CACHE;
-  const skey = normHex(env?.SECRET || mainID);
+  const skey = normHex(env?.SECRET || userID(env));
   if (!skey) throw Error();
   const key = keyFrom(skey); // 校验 SECRET 格式（32 hex 或 dd/ee/ef 前缀）
   const seed = await deriveSeed(skey);
@@ -1762,15 +1757,15 @@ async function gatePage(request, env, url) {
  * 
  * @param {import("@cloudflare/workers-types").Request} request
  */
-function getHomePage(request, env) {
-	const url = request.headers.get('Host');
+function getHomePage(request, env, token) {
+	const url = new URL(request.url).host;
 	const baseUrl = `https://${url}`;
 	const urlObj = new URL(request.url);
 	const providedPassword = urlObj.searchParams.get('password');
-	const authKey = normHex(env?.SECRET || mainID);
+	const authKey = normHex(env?.SECRET || userID(env));
 	if (providedPassword) {
 		if (providedPassword === password) {
-			return getMainPageContent(url, baseUrl, authKey);
+			return getMainPageContent(url, baseUrl, authKey, token);
 		} else {
 			return getLoginPage(url, baseUrl, true);
 		}
@@ -2020,12 +2015,14 @@ function getLoginPage(url, baseUrl, showError = false) {
  * @param {string} url 
  * @param {string} baseUrl 
  * @param {string} authKey TG 代理密钥
+ * @param {string} token 订阅路径
  * @returns {Response}
  */
-function getMainPageContent(url, baseUrl, authKey) {
-	const subA = `${baseUrl}/${subPath}`;
-	const subB = `https://sublink.eooce.com/${'c' + 'lash'}?config=${baseUrl}/${subPath}`;
-	const subC = `https://sublink.eooce.com/${'sing' + 'box'}?config=${baseUrl}/${subPath}`;
+function getMainPageContent(url, baseUrl, authKey, token) {
+	const subA = `${baseUrl}/${token}`;
+	const surgeLink = `${subA}?format=surge`;
+	const subB = `https://sublink.eooce.com/${'c' + 'lash'}?config=${subA}`;
+	const subC = `https://sublink.eooce.com/${'sing' + 'box'}?config=${subA}`;
 	const shareLink = 'https://t.' + 'me/webpr' + 'oxy?server=' + url + '&secret=' + authKey;
 
 	const html = `<!DOCTYPE html>
@@ -2234,6 +2231,7 @@ function getMainPageContent(url, baseUrl, authKey) {
         .icon-k1 { background: linear-gradient(135deg, #f59e0b, #ef4444); }
         .icon-k2 { background: linear-gradient(135deg, #06b6d4, #2563eb); }
         .icon-k3 { background: linear-gradient(135deg, #8b5cf6, #d946ef); }
+        .icon-surge { background: linear-gradient(135deg, #14b8a6, #047857); }
         .icon-tg { background: linear-gradient(135deg, #38bdf8, #0369a1); }
         
         .link-info {
@@ -2531,6 +2529,15 @@ function getMainPageContent(url, baseUrl, authKey) {
                 <i class="far fa-copy copy-icon"></i>
             </div>
             
+            <div class="link-item" onclick="copyKey('surge', 'Surge 订阅链接')">
+                <div class="link-icon icon-surge"><i class="fas fa-wave-square"></i></div>
+                <div class="link-info">
+                    <div class="link-label">Surge 订阅</div>
+                    <div class="link-value" title="${surgeLink}">${surgeLink}</div>
+                </div>
+                <i class="far fa-copy copy-icon"></i>
+            </div>
+
             <div class="link-item" onclick="copyKey('tg', '${'Tel' + 'egram WebPr' + 'oxy'} 分享链接')">
                 <div class="link-icon icon-tg"><i class="fab fa-tel${'egr' + 'am'}-plane"></i></div>
                 <div class="link-info">
@@ -2577,6 +2584,7 @@ function getMainPageContent(url, baseUrl, authKey) {
             k1: '${subA}',
             k2: '${subB}',
             k3: '${subC}',
+            surge: '${surgeLink}',
             tg: '${shareLink}'
         };
         

@@ -23,7 +23,7 @@ pages部署视频教程：https://www.youtube.com/watch?v=kNi6OwJ_e5k
 - 🚀 基于 Cloudflare Workers 和 snippets 的高性能代理
 - 🌐 vless + trojan 双协议支持
 - 🔐 密码保护的主页访问
-- 📱 支持多种客户端(v2rayN,shadowrocket,loon,karing,clash,sing-box等)
+- 📱 支持多种客户端(v2rayN,shadowrocket,loon,karing,clash,sing-box,Surge等)
 - 🌐 自动故障转移和负载均衡
 - 📊 实时连接测试和状态监控
 - 📊 默认禁用speedtest测速
@@ -42,7 +42,7 @@ pages部署视频教程：https://www.youtube.com/watch?v=kNi6OwJ_e5k
 |--------|------|--------|------|
 | `UUID`或`AUTH`或`uuid` | 用户UUID | `5dc15e15-f285-4a9d-959b-0e4fbdd77b63` | `your-uuid` |
 | `PROXYIP`或`proxyip`或`proxyIP` | 代理服务器IP列表 | `13.230.34.30` | `tw.tp81.netlib.re` |
-| `SUB_PATH`或`subpath` | 订阅路径 | `link` | `sub` |
+| `SUB_PATH`或`subpath` | 订阅路径 | 当前 UUID | `sub` |
 | `DISABLE_TROJAN`或`CLOSE_TROJAN` | 是否关闭Trojan协议，true关闭，false开启 | `false` | 默认开启 |
 
 ## 部署步骤
@@ -68,6 +68,19 @@ pages部署视频教程：https://www.youtube.com/watch?v=kNi6OwJ_e5k
 
 5. **访问自定义域名**
    - 输入登录密码进入主页查看相关订阅链接
+
+## Surge 订阅
+
+部署后，打开订阅中心，复制 **Surge 订阅** 链接，在 Surge 中通过 URL 安装配置。脚本直接生成托管配置，更新间隔为 24 小时。局域网直连，其他流量默认自动选节点，也可在 `Cloudflare` 策略组中手动切换。
+
+| 脚本 | 订阅地址 |
+|------|------|
+| `_worker.js` | `https://你的域名/<SUB_PATH>?format=surge`，未设置路径时使用 UUID |
+| `snippets.js`、`trojan.js`、`xhttp/xhttp.js` | `https://你的域名/sub/<UUID>?format=surge`，如自定义了 Trojan 订阅路径，请替换 UUID |
+
+已有自己的配置时，把链接中的 `format=surge` 改为 `format=surge-list`，即可在策略组的 `policy-path` 中仅订阅节点。通用订阅地址会自动识别 Surge，其他客户端默认仍使用 Base64。请妥善保管订阅链接。
+
+[VLESS](https://manual.nssurge.com/policies/vless.html)（含 XHTTP）需要 Surge iOS 6.0 或 Mac 6.12 及以上版本。旧版客户端可使用主 Worker 的 [Trojan](https://manual.nssurge.com/policies/trojan.html) 节点，请保持 Trojan 开启。独立的 `shadowsocks.js` 使用 WebSocket 插件，未提供 Surge 订阅。
 
 ## snippets / workers 路径进阶用法
 
